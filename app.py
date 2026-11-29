@@ -12,6 +12,8 @@ except ImportError:
 # --- 环境变量 (可在Settings里设置secrets或者私库直接填写在双引号里)---
 PURATYA_TOKEN = os.environ.get('PURATYA_TOKEN') or os.environ.get('COOKIE_VALUE') or ""  # 登录 cookie 值，必填
 DISCORD_NAME  = os.environ.get('DISCORD_NAME') or ""   # 账号备注，可选
+DISCORD_TOKEN = os.environ.get('DISCORD_TOKEN') or ""   # Discord Token（cookie 失效时 OAuth 换新，可选）
+REPO_TOKEN    = os.environ.get('REPO_TOKEN') or os.environ.get('GH_TOKEN') or ""  # 写回 Secret 用，可选
 TG_CHAT_ID    = os.environ.get('TG_CHAT_ID') or ""     # Telegram Chat ID,可选，通知
 TG_BOT_TOKEN  = os.environ.get('TG_BOT_TOKEN') or ""   # Telegram Bot Token,可选
 
@@ -26,6 +28,11 @@ PROXY_SERVER  = os.environ.get('PROXY_SERVER') or "http://127.0.0.1:1080"
 REQUESTS_PROXIES = {"http": PROXY_SERVER, "https": PROXY_SERVER} if IS_PROXY else None
 
 # Cloudflare 整页挑战 / Turnstile 组件共用的 iframe 选择器
+OAUTH_CLIENT_ID = '1508034084377464903'
+OAUTH_REDIRECT_URI = 'https://cloud-api.puratya.com/auth/callback'
+OAUTH_SCOPE = 'identify'
+DISCORD_AUTHORIZE = 'https://discord.com/api/v9/oauth2/authorize'
+
 CF_IFRAME_SELECTOR = 'iframe[src*="challenges.cloudflare.com"]'
 
 # 续期按钮文案（zh/ja/en）
@@ -383,7 +390,121 @@ def open_browser(p):
     page.add_init_script(STEALTH_JS)
     return browser, page
 
-def _is_logged_in(page):
+DISCORD_OAUTH_ENTRY = f"{BASE_URL}/api/auth/login"  # 302 到 discord.com 授权页
+
+DISCORD_AUTHORIZE_JS = """
+async (cfg) => {
+    const resp = await fetch('https://discord.com/api/v9/oauth2/authorize?' + cfg.query, {
+        method: 'POST',
+        headers: {
+            'content-type': 'application/json',
+            'authorization': cfg.token,
+            'x-discord-locale': 'zh-CN'
+        },
+        body: JSON.stringify({
+            permissions: '0',
+            authorize: true,
+            integration_type: 0,
+            location_context: { guild_id: '10000', channel_id: '10000', channel_type: 10000 }
+        })
+    });
+    let data = {};
+    try { data = await resp.json(); } catch (e) {}
+    return { status: resp.status, location: (data && data.location) || '' };
+}
+"""
+
+def _extract_authorize_query(url):
+    """从 discord.com 授权 URL 提取 OAuth2 query（含 client_id/redirect_uri/scope/state）"""
+    if not url:
+        return ""
+    if '/oauth2/authorize' in url and '?' in url:
+        return url.split('?', 1)[1]
+    m = re.search(r'[?&]redirect_to=([^&]+)', url)
+    if m:
+        try:
+            target = urllib.parse.unquote(m.group(1))
+        except Exception:
+            return ""
+        if 'oauth2/authorize?' in target:
+            return target.split('oauth2/authorize?', 1)[1]
+    return ""
+
+def discord_login(page):
+    """Cookie 失效后的备用登录（参考 eooce/Auto-Renew-HidenCloud-2）：
+    1) 打开站点 /api/auth/login，浏览器被 302 到 discord.com 授权页（state 已绑定站点会话）
+    2) 在 discord.com 页面上下文用 DISCORD_TOKEN 调授权 API（真实浏览器 TLS，等效点“授权”按钮）
+    3) 浏览器访问带 code 的回调 → 站点建立会话
+    成功后返回 True，并把新 cookie 值写到全局 PURATYA_TOKEN
+    """
+    global PURATYA_TOKEN
+    if not DISCORD_TOKEN:
+        log("ℹ️ 未配置 DISCORD_TOKEN，跳过 Discord OAuth 备用登录")
+        return False
+    log("🔑 尝试 Discord OAuth 备用登录...")
+    try:
+        page.goto(DISCORD_OAUTH_ENTRY, wait_until="domcontentloaded", timeout=60000)
+        query = ""
+        nav_start = time.time()
+        while time.time() - nav_start < 90:
+            url = page.url or ""
+            if 'discord.com' in url:
+                query = _extract_authorize_query(url)
+                if query:
+                    break
+            elif COOKIE_DOMAIN in url:
+                if '/auth/success' in url or '/auth/callback' in url:
+                    handle_cloudflare(page, timeout=60)
+                elif _is_security_check_page(page) or _has_interstitial_iframe(page):
+                    handle_cloudflare(page, timeout=60)
+                elif _is_logged_in(page):
+                    log("✅ Discord 会话已授权，OAuth 自动回调完成")
+                    PURATYA_TOKEN = _read_session_cookie(page) or PURATYA_TOKEN
+                    return True
+            elif 'discord.com' not in url:
+                handle_cloudflare(page, timeout=60)
+            time.sleep(1)
+        if not query:
+            log(f"❌ 未能获取 Discord OAuth 授权参数，当前URL: {page.url}")
+            page.screenshot(path="discord_oauth_fail.png")
+            return False
+        log("🔗 已获取 Discord 授权参数")
+        result = page.evaluate(DISCORD_AUTHORIZE_JS, {"query": query, "token": DISCORD_TOKEN}) or {}
+        location = result.get("location", "")
+        status = result.get("status", 0)
+        if status != 200 or not location:
+            log(f"❌ Discord 授权失败 (HTTP {status})，DISCORD_TOKEN 可能已失效")
+            page.screenshot(path="discord_auth_fail.png")
+            return False
+        page.goto(location, wait_until="domcontentloaded", timeout=60000)
+        handle_cloudflare(page, timeout=120)
+        time.sleep(3)
+        handle_cloudflare(page, timeout=60)
+        if _is_logged_in(page):
+            fresh = _read_session_cookie(page)
+            if fresh:
+                PURATYA_TOKEN = fresh
+            log("✅ Discord OAuth 登录成功！已进入 dashboard")
+            return True
+        log(f"❌ Discord OAuth 回调后未进入 dashboard，当前URL: {page.url}")
+        page.screenshot(path="discord_login_fail.png")
+        return False
+    except Exception as e:
+        log(f"❌ Discord OAuth 登录异常: {e}")
+        page.screenshot(path="discord_login_error.png")
+        return False
+
+def _read_session_cookie(page):
+    """从浏览器上下文读取当前登录会话 cookie 值"""
+    try:
+        for c in page.context.cookies():
+            if c.get('name') == COOKIE_NAME and c.get('value'):
+                return c['value']
+    except Exception:
+        pass
+    return ""
+
+def _is_logged_in(page, verbose=False):
     """通过 /api/dashboard 判断 cookie 登录态是否有效"""
     try:
         res = page.evaluate(
@@ -394,8 +515,127 @@ def _is_logged_in(page):
             }
             """
         )
+        if verbose:
+            log(f"🔍 登录检测: /dashboard={res.get('status') if res else 'no-result'}, url={page.url}")
         return bool(res and res.get("ok"))
-    except Exception:
+    except Exception as e:
+        if verbose:
+            log(f"🔍 登录检测异常: {e}, url={page.url}")
+        return False
+
+def refresh_token_via_discord():
+    """Cookie 失效时，用 DISCORD_TOKEN 走 Discord OAuth 换新登录 cookie（纯 HTTP，仅用于登录）"""
+    if not DISCORD_TOKEN:
+        log("🔑 未配置 DISCORD_TOKEN，无法自动换新")
+        return None
+    dc = DISCORD_TOKEN.split(",")[-1].strip()
+    log("🔑 通过 Discord OAuth 换新登录 cookie...")
+    sess = requests.Session()
+    proxies_d = {"http": PROXY_SERVER, "https": PROXY_SERVER} if IS_PROXY else None
+    ua = {"User-Agent": DEFAULT_UA}
+    try:
+        r1 = sess.get(f"{BASE_URL}/api/auth/login", headers=ua, allow_redirects=False, timeout=30)
+        loc1 = r1.headers.get("Location") or ""
+        if not loc1:
+            log(f"🔑 /api/auth/login 未跳转 (status={r1.status})")
+            return None
+        r2 = sess.get(loc1 if loc1.startswith("http") else BASE_URL + loc1,
+                      headers=ua, allow_redirects=False, timeout=30)
+        loc2 = r2.headers.get("Location") or ""
+        if "discord.com/oauth2/authorize" not in loc2:
+            log(f"🔑 未跳转到 Discord 授权页: {loc2[:120]}")
+            return None
+        state = re.findall(r"[?&]state=([^&]+)", loc2)
+        state = state[0] if state else ""
+        if not state:
+            log("🔑 未能解析 OAuth state")
+            return None
+        log("🔑 已获取 OAuth state")
+        auth_query = {
+            "client_id": OAUTH_CLIENT_ID,
+            "response_type": "code",
+            "redirect_uri": OAUTH_REDIRECT_URI,
+            "scope": OAUTH_SCOPE,
+            "state": state,
+        }
+        auth_url = DISCORD_AUTHORIZE + "?" + "&".join(f"{k}={requests.utils.quote(str(v), safe='')}" for k, v in auth_query.items())
+        dresp = requests.post(
+            auth_url,
+            headers={
+                "Authorization": dc,
+                "Content-Type": "application/json",
+                "Origin": "https://discord.com",
+                "Referer": auth_url,
+                "User-Agent": DEFAULT_UA,
+                "x-discord-locale": "zh-CN",
+            },
+            json={
+                "permissions": "0",
+                "authorize": True,
+                "integration_type": 0,
+                "location_context": {"guild_id": "10000", "channel_id": "10000", "channel_type": 10000},
+            },
+            proxies=proxies_d, timeout=20)
+        if dresp.status_code != 200:
+            log(f"🔑 Discord 授权失败: HTTP {dresp.status_code} - {dresp.text[:200]}")
+            return None
+        callback = (dresp.json() or {}).get("location") or ""
+        if not callback:
+            log(f"🔑 Discord 授权响应中未找到 location: {dresp.text[:200]}")
+            return None
+        log("🔑 已拿到回调 URL")
+        cb = sess.get(callback, headers=ua, allow_redirects=True, timeout=30)
+        code = ""
+        for u in [cb.url] + [r.url for r in cb.history]:
+            m = re.findall(r"[?&]code=([^&]+)", u or "")
+            if m:
+                code = m[0]
+                break
+        if not code:
+            log(f"🔑 回调未返回授权码 (status={cb.status_code}, final={cb.url[:120]})")
+            return None
+        ex = sess.post(f"{BASE_URL}/api/auth/exchange", headers={**ua, "Content-Type": "application/json"},
+                       json={"code": code}, timeout=30)
+        new_token = ""
+        try:
+            new_token = (ex.json() or {}).get("token") or ""
+        except Exception:
+            pass
+        if not new_token:
+            for c in sess.cookies:
+                if c.name == COOKIE_NAME:
+                    new_token = c.value or ""
+        if not new_token:
+            log(f"🔑 /api/auth/exchange 未返回 token (status={ex.status_code}): {ex.text[:200]}")
+            return None
+        log(f"🔑 已获取新登录 cookie (len={len(new_token)})")
+        return new_token
+    except Exception as e:
+        log(f"🔑 Discord OAuth 换新异常: {e}")
+        return None
+
+def write_token_to_secret(new_token):
+    """把新 cookie 写回 GitHub Secret PURATYA_TOKEN（需 REPO_TOKEN，且 GITHUB_REPOSITORY 存在）"""
+    if not new_token or not REPO_TOKEN:
+        log("🔑 未配置 REPO_TOKEN，跳过写回，请手动更新 Secret PURATYA_TOKEN")
+        return False
+    repo = os.environ.get("GITHUB_REPOSITORY") or ""
+    if not repo:
+        log("🔑 非 GitHub Actions 环境，跳过写回")
+        return False
+    try:
+        import subprocess
+        r = subprocess.run(
+            ["gh", "secret", "set", "PURATYA_TOKEN", "--body", new_token, "--repo", repo],
+            env={**os.environ, "GH_TOKEN": REPO_TOKEN},
+            capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            log(f"🔑 新 cookie 已写回 GitHub Secret PURATYA_TOKEN (len={len(new_token)})")
+            return True
+        log(f"🔑 写回失败: {(r.stderr or r.stdout or '')[:200]}")
+        return False
+    except Exception as e:
+        log(f"🔑 写回异常: {e}")
         return False
 
 def fetch_dashboard(page):
@@ -603,6 +843,7 @@ def renew_all(page):
 
 def login(page):
     """Puratya 只支持 Discord OAuth，无法账号密码登录，只能注入 cookie"""
+    global PURATYA_TOKEN
     if not PURATYA_TOKEN:
         log("❌ 缺少登录凭证（PURATYA_TOKEN / COOKIE_VALUE）")
         return False
@@ -627,10 +868,34 @@ def login(page):
                           " localStorage.setItem('i18nextLng', 'zh'); }")
         except Exception:
             pass
-        if _is_logged_in(page):
+        if _is_logged_in(page, verbose=True):
             log("✅ Cookie 登录成功！当前已到达 dashboard 页面")
             return True
-        log("❌ Cookie 失效，请更换（F12 → 应用程序 → Cookie 复制最新值）")
+        log("❌ Cookie 失效，尝试 Discord OAuth 备用登录...")
+        if discord_login(page):
+            write_token_to_secret(PURATYA_TOKEN)
+            return True
+        fresh = refresh_token_via_discord()
+        if fresh:
+            PURATYA_TOKEN = fresh
+            write_token_to_secret(fresh)
+            page.context.add_cookies([{
+                'name': COOKIE_NAME,
+                'value': fresh,
+                'domain': COOKIE_DOMAIN,
+                'path': '/',
+                'expires': int(time.time()) + 3600 * 24 * 30,
+                'httpOnly': True,
+                'secure': True,
+                'sameSite': 'Lax'
+            }])
+            page.goto(DASH_URL, wait_until="domcontentloaded", timeout=60000)
+            handle_cloudflare(page, timeout=120)
+            time.sleep(3)
+            if _is_logged_in(page, verbose=True):
+                log("✅ Discord OAuth 换新登录成功！")
+                return True
+        log("❌ 登录失败（Cookie 失效且换新未成功）")
         page.screenshot(path="login_fail.png")
         return False
     except Exception as e:
