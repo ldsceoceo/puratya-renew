@@ -78,6 +78,91 @@ def get_current_ip(proxy_server=None):
         log(f"❌ 获取出口IP失败: {e}")
         return "获取失败"
 
+def api_preflight():
+    """纯 HTTP API 巡检：返回 (ok, pending_names)。
+    ok=True 时 pending 为剩余 < RENEW_THRESHOLD_H 的目标名列表；
+    ok=False 表示 HTTP 巡检失败（被 CF 拦/超时等），调用方应回退浏览器。"""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+        "Referer": DASH_URL,
+    }
+    cookies = {COOKIE_NAME: PURATYA_TOKEN}
+    try:
+        resp = requests.get(f"{BASE_URL}/api/dashboard", headers=headers,
+                            cookies=cookies, timeout=20, proxies=REQUESTS_PROXIES)
+        if resp.status_code != 200:
+            log(f"⚠️ API 巡检失败: HTTP {resp.status_code}，回退浏览器巡检")
+            return False, []
+        data = resp.json()
+        pending = []
+        for group in ("bots", "sites"):
+            bucket = data.get(group) or {}
+            items = bucket.get(group) or []
+            for it in items:
+                timer = it.get("timer") or {}
+                if timer.get("exempt"):
+                    continue
+                try:
+                    rem = float(timer.get("remaining_hours") or 0)
+                except (TypeError, ValueError):
+                    rem = 0
+                name = it.get("name") or it.get("display_name") or "?"
+                if rem < RENEW_THRESHOLD_H:
+                    pending.append(name)
+                    log(f"🟡 API 巡检: {name} 剩余 {rem:.0f}h < {RENEW_THRESHOLD_H}h，需要续期")
+                else:
+                    log(f"⏭ API 巡检: {name} 剩余 {rem:.0f}h ≥ {RENEW_THRESHOLD_H}h，跳过")
+        return True, pending
+    except Exception as e:
+        log(f"⚠️ API 巡检异常: {e}，回退浏览器巡检")
+        return False, []
+
+def api_preflight():
+    """纯 HTTP 巡检 /api/dashboard，不启动浏览器。
+    返回 (precheck_ok, pending)：
+    - precheck_ok=False：HTTP 被 CF 拦或接口异常，需回退浏览器流程
+    - pending：剩余 < RENEW_THRESHOLD_H 且非 exempt 的目标数
+    """
+    headers = {
+        "User-Agent": DEFAULT_UA,
+        "Accept": "application/json",
+        "Referer": DASH_URL,
+    }
+    cookies = {COOKIE_NAME: PURATYA_TOKEN}
+    try:
+        resp = requests.get(f"{BASE_URL}/api/dashboard", headers=headers,
+                            cookies=cookies, timeout=20, proxies=REQUESTS_PROXIES)
+        if resp.status_code != 200:
+            log(f"⚠️ API 巡检 HTTP {resp.status_code}，回退浏览器流程")
+            return False, 0
+        data = resp.json()
+    except Exception as e:
+        log(f"⚠️ API 巡检失败: {e}，回退浏览器流程")
+        return False, 0
+
+    items = []
+    bots = (data.get("bots") or {}).get("bots") or []
+    items.extend(bots)
+    items.extend(data.get("sites") or [])
+    pending = 0
+    for it in items:
+        timer = it.get("timer") or {}
+        if timer.get("exempt"):
+            continue
+        try:
+            rem = float(timer.get("remaining_hours") or 0)
+        except (TypeError, ValueError):
+            rem = 0
+        name = it.get("name") or it.get("display_name") or "?"
+        if rem >= RENEW_THRESHOLD_H:
+            log(f"⏭ API 预检: {name} 剩余 {rem:.0f}h ≥ {RENEW_THRESHOLD_H}h")
+        else:
+            log(f"⏳ API 预检: {name} 剩余 {rem:.0f}h < {RENEW_THRESHOLD_H}h，需续期")
+            pending += 1
+    log(f"📋 API 预检: 共 {len(items)} 个目标，{pending} 个需要续期")
+    return True, pending
+
 def send_telegram_notification(status, old_due, new_due, current_ip="未知"):
     """发送 Telegram 通知"""
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
@@ -953,6 +1038,11 @@ def main():
 
             current_ip = get_current_ip(PROXY_SERVER)
             log(f"🎯 当前出口IP: {current_ip}")
+
+            pre_ok, pending = api_preflight()
+            if pre_ok and not pending:
+                log(f"✅ API 巡检完成：所有目标剩余 ≥ {RENEW_THRESHOLD_H}h，无需续期，不启动浏览器、不通知")
+                sys.exit(0)
 
             log("🚀 启动反检测内核浏览器...")
             browser, page = open_browser(p)
