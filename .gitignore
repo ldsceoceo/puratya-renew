@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+venv/
+agentscribe-*
+storage-state*.json
+slim-storage-state.json
+screenshots/
+*.png
+time.txt
+as/
+downloaded_files/
