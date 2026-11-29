@@ -28,6 +28,8 @@ PROXY_SERVER  = os.environ.get('PROXY_SERVER') or "http://127.0.0.1:1080"
 REQUESTS_PROXIES = {"http": PROXY_SERVER, "https": PROXY_SERVER} if IS_PROXY else None
 
 # Cloudflare 整页挑战 / Turnstile 组件共用的 iframe 选择器
+RENEW_THRESHOLD_H = 48  # API 巡检阈值：剩余不足 48h 才走浏览器续期
+
 OAUTH_CLIENT_ID = '1508034084377464903'
 OAUTH_REDIRECT_URI = 'https://cloud-api.puratya.com/auth/callback'
 OAUTH_SCOPE = 'identify'
@@ -292,7 +294,7 @@ def handle_cloudflare(page, timeout=240):
         pass
     return False
 
-def solve_modal_turnstile(page, timeout=90):
+def solve_modal_turnstile(page, timeout=150):
     """处理续期弹窗「確認しています…」里的 Turnstile 验证"""
     log("🛡️ 开始处理 Turnstile 验证...")
     start = time.time()
@@ -301,10 +303,19 @@ def solve_modal_turnstile(page, timeout=90):
     no_frame_seconds = 0
     while time.time() - start < timeout:
         # 1) token 已生成 → 验证通过
-        if _get_turnstile_token(page):
+        try:
+            token = _get_turnstile_token(page)
+        except Exception as e:
+            log(f"⚠️ token 检测异常: {e}")
+            token = None
+        if token:
             log("✅ Turnstile 验证通过！")
             return True
-        frames = _find_visible_cf_frames(page)
+        try:
+            frames = _find_visible_cf_frames(page)
+        except Exception as e:
+            log(f"⚠️ frame 枚举异常: {e}")
+            frames = []
         if not frames:
             # 弹窗里还没有 Turnstile（可能没加载出来），等 20 秒后视为无需验证
             no_frame_seconds += 1
@@ -315,13 +326,25 @@ def solve_modal_turnstile(page, timeout=90):
             continue
         no_frame_seconds = 0
         # 2) 已点击过且框内复选框消失（变成对勾）→ 视为通过
-        if clicks > 0 and time.time() - last_click > 4 and not _cf_checkbox_visible(page):
+        try:
+            cb_vis = _cf_checkbox_visible(page)
+        except Exception as e:
+            log(f"⚠️ 复选框状态检测异常: {e}")
+            cb_vis = False
+        if clicks > 0 and time.time() - last_click > 4 and not cb_vis:
             time.sleep(2)
-            if not _cf_checkbox_visible(page):
+            try:
+                cb_vis = _cf_checkbox_visible(page)
+            except Exception:
+                cb_vis = False
+            if not cb_vis:
                 log("✅ Turnstile 复选框已消失，视为验证通过！")
                 return True
+        # 心跳诊断：每 15 秒输出一次状态
+        if int(time.time() - start) // 15 > (clicks * 0) and int(time.time() - start) % 15 < 2:
+            log(f"⏱ Turnstile 状态: frames={len(frames)} checkbox={'可见' if cb_vis else '不可见'} clicks={clicks} 已等{int(time.time()-start)}s")
         # 3) 存在可见验证框时，每隔几秒重试点击
-        if time.time() - last_click > 6 and _cf_checkbox_visible(page):
+        if time.time() - last_click > 6 and cb_vis:
             log(f"🖱️ 点击 Turnstile 复选框（第 {clicks + 1} 次）...")
             if _click_cf_checkbox(page, frames[-1]):
                 clicks += 1
@@ -329,7 +352,7 @@ def solve_modal_turnstile(page, timeout=90):
                 time.sleep(random.uniform(3, 5))
                 continue
         # 4) 长时间检测不到可点击的复选框时，直接坐标点击兜底
-        if clicks == 0 and time.time() - start > 20 and time.time() - last_click > 6:
+        if clicks == 0 and time.time() - start > 20 and time.time() - last_click > 6 and frames:
             if _click_cf_checkbox(page, frames[-1]):
                 clicks += 1
                 last_click = time.time()
@@ -783,7 +806,7 @@ def renew_target(page, target):
         return False
 
     handle_cloudflare(page, timeout=60)
-    if not solve_modal_turnstile(page, timeout=90):
+    if not solve_modal_turnstile(page, timeout=150):
         log("⚠️ Turnstile 未确认通过，尝试取消弹窗后判定失败...")
         page.screenshot(path="turnstile_timeout.png")
         if modal_open(page):
@@ -809,8 +832,19 @@ def renew_all(page):
     if not targets:
         log("❌ 未读取到任何 Bot/网站（cookie 可能已失效）")
         return 0, 0, []
-    pending = [t for t in targets if not t["exempt"]]
-    log(f"📋 共 {len(targets)} 个目标，其中 {len(pending)} 个需要续期")
+    pending = []
+    for t in targets:
+        if t["exempt"]:
+            continue
+        try:
+            rem = float(t["remaining"] or 0)
+        except (TypeError, ValueError):
+            rem = 0
+        if rem >= RENEW_THRESHOLD_H:
+            log(f"⏭ API 巡检: {t['name']} 剩余 {rem:.0f}h ≥ {RENEW_THRESHOLD_H}h，跳过浏览器续期")
+            continue
+        pending.append(t)
+    log(f"📋 API 巡检: 共 {len(targets)} 个目标，{len(pending)} 个剩余 < {RENEW_THRESHOLD_H}h 需要续期")
 
     success = 0
     total = 0
