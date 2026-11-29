@@ -3,7 +3,7 @@ name: Auto Renew Puratya
 on:
   workflow_dispatch:
   schedule:
-    - cron: '30 22 * * 5' # 7天计时器，每周五续一次（UTC 22:30 = 北京时间周六 06:30）
+    - cron: '30 22 */6 * *' # 7天计时器，每6天巡检一次（UTC 22:30 = 北京时间次日 06:30）
 
 permissions:
   contents: write
@@ -50,20 +50,6 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u app.py
-
-      # 更新时间到time.txt,避免6个月未更新导致工作流暂停
-      - name: 🕒 更新时间
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
-          git add time.txt
-          if git diff --cached --quiet; then
-            echo "No need to commit"
-          else
-            git commit -m "⏱️ Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
-            git push origin main
-          fi
 
       - name: 🧹 清理旧的工作流运行记录
         if: always()
